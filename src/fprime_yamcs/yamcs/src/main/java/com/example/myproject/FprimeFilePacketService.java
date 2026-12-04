@@ -108,7 +108,7 @@ import org.yamcs.yarch.YarchDatabaseInstance;
  *   <li>Uplinks run serially on a single executor thread
  *   <li>No retransmit on either side (F´ {@code FilePacket} is
  *       fire-and-forget; this service reflects that)
- *   <li>No pause / resume / cancel (protocol doesn't support it)
+ *   <li>No pause / resume, and only uplinks can be cancelled
  *   <li>{@link #startDownload} not yet implemented
  *   <li>No remote file listing
  * </ul>
@@ -1263,8 +1263,9 @@ public class FprimeFilePacketService extends AbstractFileTransferService impleme
 
     @Override
     public void cancel(FileTransfer transfer) {
-        throw new UnsupportedOperationException(
-                "Cancel not supported; Fw::FilePacket transfers are fire-and-forget");
+        // YAMCS only calls this when cancellable() is true, which means a
+        // running upload. runUplink sees the flag before its next packet.
+        ((FprimeFileTransfer) transfer).cancelRequested = true;
     }
 
     @Override
@@ -1316,6 +1317,11 @@ public class FprimeFilePacketService extends AbstractFileTransferService impleme
 
     private void runUplink(FprimeFileTransfer transfer, byte[] content) {
         try {
+            // An upload cancelled while it waited in the queue sends nothing.
+            if (transfer.cancelRequested) {
+                markCancelled(transfer);
+                return;
+            }
             transfer.setStartTime(TimeEncoding.getWallclockTime());
             LOG.info("Uplink START: id={} bucket={} object={} -> {} ({} bytes)",
                     transfer.getId(), transfer.getBucketName(), transfer.getObjectName(),
@@ -1329,6 +1335,13 @@ public class FprimeFilePacketService extends AbstractFileTransferService impleme
             // Data×N — update transferredSize after each chunk so the UI
             // progress bar animates.
             for (int offset = 0; offset < content.length; offset += uplinkChunkSize) {
+                if (transfer.cancelRequested) {
+                    // F´'s FileUplink closes the file on a Cancel packet and
+                    // waits for a new Start. It keeps the part it already wrote.
+                    sendFilePacket(buildCancelPacket(seq + 1));
+                    markCancelled(transfer);
+                    return;
+                }
                 int len = Math.min(uplinkChunkSize, content.length - offset);
                 seq++;
                 sendFilePacket(buildDataPacket(seq, offset, content, offset, len));
@@ -1354,6 +1367,12 @@ public class FprimeFilePacketService extends AbstractFileTransferService impleme
         }
     }
 
+    private static void markCancelled(FprimeFileTransfer transfer) {
+        transfer.setFailureReason("cancelled");
+        transfer.setState(TransferState.FAILED);
+        LOG.info("Uplink CANCELLED: id={} object={}", transfer.getId(), transfer.getObjectName());
+    }
+
     // ----------------------------------------------------------------------
     // FprimeFileTransfer — in-memory transfer state
     // ----------------------------------------------------------------------
@@ -1371,6 +1390,7 @@ public class FprimeFilePacketService extends AbstractFileTransferService impleme
         private volatile long transferredSize;
         private volatile TransferState state = TransferState.RUNNING;
         private volatile String failureReason;
+        private volatile boolean cancelRequested;
         // For downlink transfers triggered via startDownload(), this is
         // the CommandId of the synthesized FileDownlink.SendFile command.
         // We publish verification results against this CommandId so
@@ -1405,7 +1425,9 @@ public class FprimeFilePacketService extends AbstractFileTransferService impleme
         @Override public long getStartTime() { return startTime; }
         @Override public String getTransferType() { return "FwFilePacket"; }
         @Override public boolean pausable() { return false; }
-        @Override public boolean cancellable() { return false; }
+        @Override public boolean cancellable() {
+            return direction == TransferDirection.UPLOAD && state == TransferState.RUNNING;
+        }
 
         void setStartTime(long t) { this.startTime = t; }
         void setTransferredSize(long n) { this.transferredSize = n; }
@@ -1488,6 +1510,15 @@ public class FprimeFilePacketService extends AbstractFileTransferService impleme
         bb.putInt(byteOffset);
         bb.putShort((short) len);
         bb.put(source, srcOff, len);
+        return bb.array();
+    }
+
+    private static byte[] buildCancelPacket(int seq) {
+        // [descriptor U16=3][type U8=3][seq U32]
+        ByteBuffer bb = ByteBuffer.allocate(2 + 5);
+        bb.putShort((short) FW_PACKET_FILE_DESCRIPTOR);
+        bb.put((byte) T_CANCEL);
+        bb.putInt(seq);
         return bb.array();
     }
 
